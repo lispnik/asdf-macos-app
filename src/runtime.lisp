@@ -19,6 +19,12 @@ app that logs on every launch grows a file forever.")
 
 (defvar *app-name* "app")
 
+(defvar *helpers* '()
+  "The bundle's helper executables: (name entry-point log-p) for each, the entry
+point resolved before the dump.  A helper is another copy of the runtime in
+Contents/MacOS/, sharing the application's core; the toplevel tells which it is
+running as by the name it was started under.")
+
 (defun running-in-bundle-p () (and *bundle-root* t))
 
 (defun bundle-root ()
@@ -26,7 +32,8 @@ app that logs on every launch grows a file forever.")
       (setf *bundle-root* (locate-bundle-root))))
 
 (defun locate-bundle-root ()
-  "Walk up from the running executable looking for Foo.app/Contents/MacOS/exe."
+  "Walk up from the running executable looking for Foo.app/Contents/MacOS/exe,
+or Foo.appex/Contents/MacOS/exe for a helper inside an app extension."
   (let* ((exe (or (ignore-errors (uiop:argv0))
                   #+sbcl (namestring sb-ext:*runtime-pathname*)))
          (dirs (and exe (pathname-directory (uiop:parse-native-namestring exe)))))
@@ -36,7 +43,8 @@ app that logs on every launch grows a file forever.")
         (when (and (equal (first tail) "Contents")
                    (equal (second tail) "MacOS")
                    (stringp appdir)
-                   (uiop:string-suffix-p appdir ".app"))
+                   (or (uiop:string-suffix-p appdir ".app")
+                       (uiop:string-suffix-p appdir ".appex")))
           (make-pathname :directory (butlast dirs 2)
                          :name nil :type nil :version nil))))))
 
@@ -107,6 +115,11 @@ make Contents/Resources/sbcl/ SBCL's home.  Runs first of the restore hooks."
   (register-foreign-directory)
   (use-bundled-contribs))
 
+(defun %library-init-hook ()
+  "Run when a core with callable exports starts in an extension: what
+UIOP:RESTORE-IMAGE would have run, there being no toplevel to run it."
+  (uiop:call-image-restore-hook))
+
 (defun install-bundle-restore-hook ()
   "Make %BUNDLE-RESTORE-HOOK the first restore hook to run.  UIOP runs them in
 the order they were registered, the reverse of the list, so it goes last in the
@@ -142,19 +155,44 @@ shipped bundle, and for tests that must not write to the real home directory.")
   (remove-if (lambda (a) (and (stringp a) (uiop:string-prefix-p "-psn_" a)))
              args))
 
+(defun executable-name-of (argv0)
+  "The file name the process was started as, from ARGV0."
+  (and argv0 (plusp (length argv0))
+       (let ((slash (position #\/ argv0 :from-end t)))
+         (if slash (subseq argv0 (1+ slash)) argv0))))
+
+(defun running-executable ()
+  "The path of the executable this process is running.
+
+Not UIOP:ARGV0, which answers argv[0] only in an image dumped as an
+executable, and the bundle's is a core beside a runtime: there it answers NIL,
+whatever the process was started as.  SBCL's *RUNTIME-PATHNAME* is the
+runtime's own path, which for a helper is the helper's."
+  (or #+sbcl (and sb-ext:*runtime-pathname* (namestring sb-ext:*runtime-pathname*))
+      (ignore-errors (uiop:argv0))))
+
+(defun started-as-helper (&optional (executable (running-executable)))
+  "The entry of *HELPERS* this process was started as, or NIL for the
+application itself."
+  (let ((name (executable-name-of executable)))
+    (and name (assoc name *helpers* :test #'string=))))
+
 (defun %app-toplevel ()
   "The dumped image's entry point. Sets up the bundle environment, then
-calls the user's entry point."
+calls the user's entry point -- or a helper's, when started as one."
   ;; Done already by %BUNDLE-RESTORE-HOOK, and again in case something
   ;; removed it from the restore hooks; each step is idempotent.
   (%bundle-restore-hook)
   ;; Finder launches with cwd = /
   (setf *default-pathname-defaults* (user-homedir-pathname))
-  (let ((log (and *log-to-file* (running-in-bundle-p) (app-log-file))))
+  (let* ((helper (started-as-helper))
+         (entry (if helper (second helper) *entry-point*))
+         (log (and (if helper (third helper) *log-to-file*)
+                   (running-in-bundle-p) (app-log-file))))
     (flet ((go! ()
              (setf uiop:*command-line-arguments*
                    (clean-arguments uiop:*command-line-arguments*))
-             (funcall (resolve-entry-point *entry-point*))))
+             (funcall (resolve-entry-point entry))))
       (handler-case
           (if log
               (progn

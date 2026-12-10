@@ -17,6 +17,8 @@
     ("app/extra.txt" . "app/extra.txt")
     ("app/res/note.txt" . "app/res/note.txt")
     ("app/res/sub/nested.txt" . "app/res/sub/nested.txt")
+    ("app/ext/Thumbnailer.swift" . "app/ext/Thumbnailer.swift")
+    ("app/ext/LispThumbnailer.m" . "app/ext/LispThumbnailer.m")
     ("lib/macos-app-test-lib.asd.in" . "lib/macos-app-test-lib.asd")
     ("lib/lib.lisp" . "lib/lib.lisp")))
 

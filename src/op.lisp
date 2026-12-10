@@ -45,7 +45,10 @@
    (entitlements  :initarg :entitlements         :initform :sbcl-default
                   :reader app-entitlements)
    (hardened      :initarg :hardened-runtime     :initform t :reader app-hardened-p)
-   (compression   :initarg :compression          :initform nil :reader app-compression)))
+   (compression   :initarg :compression          :initform nil :reader app-compression)
+   (helpers       :initarg :bundle-helpers       :initform nil :reader app-helpers)
+   (plugins       :initarg :bundle-plugins       :initform nil :reader app-plugins)
+   (extensions    :initarg :bundle-extensions    :initform nil :reader app-extensions)))
 
 ;;; ------------------------------------------------------------------
 ;;; operations
@@ -58,6 +61,12 @@ child Lisp, because SAVE-LISP-AND-DIE terminates the process that calls it."))
   ((asdf::selfward-operation :initform 'asdf:load-op :allocation :class))
   (:documentation "Dump the executable into Contents/MacOS/. This is what the
 child Lisp performs; it never returns."))
+
+(defclass asdf::macos-app-library-image-op (asdf::selfward-operation)
+  ((asdf::selfward-operation :initform 'asdf:load-op :allocation :class))
+  (:documentation "Dump the core the bundle's Lisp-running extensions load, with
+their exports as :CALLABLE-EXPORTS. Performed in a child of its own; it never
+returns."))
 
 ;;; ------------------------------------------------------------------
 ;;; system -> spec
@@ -126,7 +135,13 @@ child Lisp performs; it never returns."))
      :signing-identity (app-identity system)
      :entitlements (app-entitlements system)
      :hardened-runtime-p (app-hardened-p system)
-     :compression (app-compression system))))
+     :compression (app-compression system)
+     :helpers (mapcar #'parse-helper (app-helpers system))
+     :plugins (mapcar (lambda (p) (parse-plugin p (asdf:system-source-directory system)))
+                      (app-plugins system))
+     :extensions (mapcar (lambda (e)
+                           (parse-extension e (asdf:system-source-directory system)))
+                         (app-extensions system)))))
 
 ;;; ------------------------------------------------------------------
 ;;; child process
@@ -196,16 +211,22 @@ bound."
     (:dumping-image   . "dumping the executable"))
   "What each phase means, for the parent's error message.")
 
-(defun child-fasl-cache ()
-  "Where the child compiles to: beside ASDF's usual cache, but not in it."
-  (uiop:xdg-cache-home "common-lisp/asdf-macos-app-child/"))
+(defun child-fasl-cache (&key (home (sb-int:sbcl-homedir-pathname)))
+  "Where the child compiles to: beside ASDF's usual cache, but not in it, and
+apart for each SBCL installation.  ASDF names a cache by version and platform
+only, and two builds of one version -- one with --with-sb-safepoint, one
+--with-sb-linkable-runtime, say -- reject each other's fasls."
+  (uiop:xdg-cache-home "common-lisp/asdf-macos-app-child/"
+                       (format nil "~(~36r~)/"
+                               (sxhash (if home (uiop:native-namestring home) "")))))
 
 (defun cl-user-symbol (name)
   "Symbols in the bootstrap must be readable by the child before any of our
 packages exist there, so they live in CL-USER."
   (intern name (find-package :cl-user)))
 
-(defun child-bootstrap-forms (asd system-name status-file registry)
+(defun child-bootstrap-forms (asd system-name status-file registry
+                              &optional (operation 'asdf::macos-app-image-op))
   "The forms the child --loads. Built as data and printed, rather than
 interpolated into a template: a template is read as one opaque string, so an
 arity or quoting mistake in it is only caught, if at all, by the compiler in
@@ -254,7 +275,7 @@ in the child."
         (,enter :loading-system)
         (asdf:load-system ,system-name)
         (,enter :dumping-image)
-        (asdf:operate 'asdf::macos-app-image-op ,system-name)))))
+        (asdf:operate ',operation ,system-name)))))
 
 (defun write-child-bootstrap (stream forms)
   (with-standard-io-syntax
@@ -289,7 +310,8 @@ in the child."
        (barf "Child Lisp failed while ~a:~%~a~@[~%~%~a~]"
              (or what phase) (getf status :error) (getf status :backtrace))))))
 
-(defun dump-in-child (system spec)
+(defun dump-in-child (system spec &key (operation 'asdf::macos-app-image-op)
+                                       (output (core-path spec)))
   (uiop:with-temporary-file (:pathname status :keep nil :type "sexp")
     (uiop:with-temporary-file (:pathname boot :keep nil :type "lisp"
                                :stream bs :direction :output)
@@ -297,7 +319,8 @@ in the child."
        bs (child-bootstrap-forms (asdf:system-source-file system)
                                  (asdf:component-name system)
                                  status
-                                 (child-source-registry-form system)))
+                                 (child-source-registry-form system)
+                                 operation))
       :close-stream
       (let ((cmd (append (list (child-lisp))
                          #+sbcl (list "--dynamic-space-size"
@@ -316,10 +339,10 @@ in the child."
                                   :ignore-error-status t))))
           (unless (zerop code)
             (child-failure code (read-child-status status)))))))
-  (unless (probe-file (core-path spec))
+  (unless (probe-file output)
     (barf "Child Lisp reported success but ~a does not exist."
-          (uiop:native-namestring (core-path spec))))
-  (core-path spec))
+          (uiop:native-namestring output)))
+  output)
 
 ;;; ------------------------------------------------------------------
 ;;; staging: build beside the target, then move into place
@@ -506,6 +529,31 @@ date.  No manifest, or one that cannot be read, is not current."
                          (and date (<= date stamp)))))
                 libraries))))
 
+(defun current-library-core (system spec)
+  "A library core a previous build put in the first Lisp-running extension, if
+it may be used again, on the same terms as CURRENT-IMAGE."
+  (unless *force-image-dump*
+    (let* ((first (first (lisp-extensions spec)))
+           (previous (and first (extension-core-path spec first :final t)))
+           (stamp (and previous (uiop:safe-file-write-date previous))))
+      (when (and stamp
+                 (> stamp (newest-input-date system))
+                 (core-from-this-sbcl-p previous))
+        previous))))
+
+(defun library-core (system spec)
+  "The library core, at LIBRARY-CORE-PATH: dumped afresh, or a clone of the
+last build's when that one is current."
+  (let ((previous (current-library-core system spec))
+        (path (library-core-path spec)))
+    (ensure-directories-exist path)
+    (if previous
+        (progn (clone-file previous path)
+               (format *standard-output* "~&; library core is current, reusing it~%")
+               path)
+        (dump-in-child system spec :operation 'asdf::macos-app-library-image-op
+                                   :output path))))
+
 (defun reuse-image (spec previous)
   (let ((core (core-path spec)))
     (ensure-directories-exist core)
@@ -537,6 +585,37 @@ date.  No manifest, or one that cannot be read, is not current."
                                   (s asdf::macos-app-system))
   nil)
 
+(defmethod asdf:perform ((o asdf::macos-app-library-image-op)
+                         (s asdf::macos-app-system))
+  ;; Runs in the child, like the image op, and like it never returns.
+  (let* ((spec (system-app-spec s))
+         (out (library-core-path spec))
+         (exports (mapcar (lambda (export)
+                            (let ((symbol (handler-case
+                                              (uiop:safe-read-from-string (cdr export)
+                                                                          :package :cl-user)
+                                            (error (e)
+                                              (barf "Export ~s: ~a" (cdr export) e)))))
+                              (unless (and symbol (symbolp symbol)
+                                           (sb-alien::alien-callable-function symbol))
+                                (barf "Export ~s names no alien callable: define it with ~
+                                       SB-ALIEN:DEFINE-ALIEN-CALLABLE." (cdr export)))
+                              (list (car export) symbol)))
+                          (library-exports spec))))
+    (ensure-directories-exist out)
+    (setf *app-name* (spec-name spec)
+          *log-to-file* nil)
+    ;; A core with exports has no toplevel: SBCL runs its init hooks and
+    ;; returns to C.  So the hooks are where UIOP's restore hooks are run,
+    ;; this library's first among them, as RESTORE-IMAGE would have.
+    (install-bundle-restore-hook)
+    (pushnew '%library-init-hook sb-ext:*init-hooks*)
+    (apply #'sb-ext:save-lisp-and-die out
+           :executable nil
+           :callable-exports exports
+           (when (spec-compression spec)
+             (list :compression (spec-compression spec))))))
+
 (defmethod asdf:perform ((o asdf::macos-app-image-op)
                          (s asdf::macos-app-system))
   ;; Runs in the child. Everything after DUMP-IMAGE is unreachable.
@@ -558,6 +637,7 @@ date.  No manifest, or one that cannot be read, is not current."
       (setf *entry-point*
             (handler-case (resolve-entry-point named)
               (error (e) (barf "Entry point ~s is not callable: ~a" named e)))))
+    (setf *helpers* (resolved-helpers spec))
     (setf *app-name* (spec-name spec)
           *log-to-file* (spec-log-p spec)
           *log-max-bytes* (spec-log-max-bytes spec))
@@ -763,6 +843,11 @@ what lets the runtime find its core with no arguments; see CORE-LINK-PATH."
     ;; Everything is assembled off to one side; a failed build must not leave a
     ;; half-written .app that Finder will happily try to launch.
     (check-runtime-choice spec)
+    ;; Before the dump, which takes a while: a clash fails at once, and so
+    ;; does an SBCL with no runtime for Lisp-running extensions to link.
+    (check-helper-names spec)
+    (when (lisp-extensions spec)
+      (libsbcl-path))
     (setf (spec-root spec) staging)
     (let ((committed nil))
       (unwind-protect
@@ -778,6 +863,11 @@ what lets the runtime find its core with no arguments; see CORE-LINK-PATH."
                (reuse-image spec previous)
                (dump-in-child s spec))
            (install-runtime spec)
+           (install-plugins spec)
+           (build-extensions spec)
+           (when (lisp-extensions spec)
+             (install-library-cores spec (library-core s spec)))
+           (install-helpers spec)
            (relocate-foreign-libraries spec)
            (sign-bundle spec)
            (commit-bundle staging final)

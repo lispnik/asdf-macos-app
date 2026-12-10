@@ -166,10 +166,177 @@ All are `defsystem` keywords on `:macos-app-system`.
 | `:entitlements` | `:sbcl-default` | or a pathname, or `nil` |
 | `:hardened-runtime` | `t` | |
 | `:compression` | `nil` | passed to `uiop:dump-image` (needs zstd-enabled SBCL) |
+| `:bundle-helpers` | none | more copies of the runtime in `Contents/MacOS/`, sharing the core, each with its own entry point and entitlements; see below |
+| `:bundle-plugins` | none | built bundles (`.appex`, `.bundle`, …) copied into `Contents/PlugIns/` and signed again; see below |
+| `:bundle-extensions` | none | app extensions (`.appex`) compiled here from Swift or Objective-C sources, optionally running Lisp in-process (`:lisp`); see below |
 
 The plist DSL: strings, integers, reals, `:true`/`:false`,
 `(:array v ...)`, `(:dict ("Key" . v) ...)`, `(:data "base64")`,
 `(:date "...")`.
+
+## Helpers, plug-ins and app extensions
+
+App extensions -- Quick Look previews and thumbnails, Share and Finder Sync
+extensions -- live in `Contents/PlugIns/`, are sandboxed, and start in
+`NSExtensionMain`, not in a Lisp toplevel. These three options put them in the
+bundle and sign everything in the right order, each piece with its own
+entitlements.
+
+There are two ways for an extension to run Lisp:
+
+- **In its own process** (`:lisp` on an extension). The extension links SBCL's
+  runtime and loads a core of its own; Lisp functions are C function pointers.
+  This is the only way for **Quick Look** extensions, which may not start
+  another program at all: their sandbox refuses even `/bin/echo`.
+- **In a helper process** (`:bundle-helpers`), for extensions whose sandbox
+  lets them start one. The helper is the application's image under another
+  name.
+
+```lisp
+:bundle-helpers
+(("wpg-render" :entry-point "wpg-browser:render-main"    ; :entitlements :inherit
+               :in ("WPGPreview")))                      ; inside the extension
+
+:bundle-extensions
+(("WPGPreview" :sources ("quicklook/Preview.swift" "quicklook/Helper.swift")
+               :extension-point "com.apple.quicklook.preview"
+               :principal-class "PreviewProvider"        ; WPGPreview.PreviewProvider
+               :frameworks ("QuickLookUI")
+               :minimum-system-version "12.0"
+               :attributes (:dict ("QLIsDataBasedPreview" . :true)
+                                  ("QLSupportedContentTypes" . (:array "com.corel.wpg")))))
+
+:bundle-plugins
+("xcode-build/Release/Share.appex")                      ; :entitlements :sandbox
+```
+
+**Helpers** are how an extension runs Lisp. Each is a copy of the bundle's
+runtime under another name. In `Contents/MacOS/` it finds the same `sbcl.core`
+through the link beside it, so a helper costs the runtime's size (about 400 KB)
+rather than the core's. The toplevel looks at the name it was started as and
+calls that helper's `:entry-point`, resolved before the dump like the
+application's.
+
+- **`:in`** names extensions or plug-ins to put the helper in, rather than the
+  application's `MacOS/`. An extension's sandbox lets it read its own `.appex`
+  and nothing of the application around it -- not its `MacOS/`, not its core --
+  so a helper an extension starts must be inside the extension. Each such
+  extension gets a copy of the core in its `Contents/Resources/`, made as an
+  APFS clone: it shares the original's blocks, so it takes no more disk, though
+  an archive of the bundle (a zip, a disk image) carries each copy in full. A helper's output is not redirected to the log unless it has
+`:log t`: its standard output is usually how it answers.
+
+- Start a helper with **`--noinform` as its first argument**. A core, unlike an
+  executable image, cannot tell the SBCL runtime to keep quiet, and without it
+  the runtime prints its banner on standard output before any Lisp runs. The
+  runtime consumes the option; the entry point does not see it.
+- `:entitlements :inherit`, the default, signs it with
+  `com.apple.security.app-sandbox` and `com.apple.security.inherit`, plus the
+  keys SBCL needs under the hardened runtime. A sandboxed extension may start
+  such a helper, and it runs **in the extension's sandbox**: it can read only
+  what the extension can, so pass it data on standard input rather than paths.
+  The flip side: an `:inherit` helper started from a shell has no sandbox to
+  inherit, and macOS kills it while setting up. Use `:entitlements nil` for a
+  helper meant to run unsandboxed.
+- Its code-signing identifier is `<bundle-identifier>.<name>` unless
+  `:identifier` says otherwise.
+
+**`:lisp`** makes an extension run Lisp in its own process:
+
+```lisp
+(sb-alien:define-alien-callable ("wpg_render_png" render-png) sb-alien:int
+    ((data (* (sb-alien:unsigned 8))) (length sb-alien:int) ...)
+  ...)
+```
+
+```lisp
+:bundle-extensions
+(("WPGThumbnail" :sources ("quicklook/Thumbnail.swift")
+                 :extension-point "com.apple.quicklook.thumbnail"
+                 :principal-class "ThumbnailProvider"
+                 :lisp (:exports ("wpg-browser::wpg-render-png")   ; C: wpg_render_png
+                        :header "quicklook/WPGLisp.h"           ; Swift's view of them
+                        :dynamic-space-size "512MB")))
+```
+
+- The build dumps a second core, in a child Lisp of its own, with the exports
+  as `:callable-exports`, and puts it in each such extension's
+  `Contents/Resources/sbcl.core` (cloned, after the first). It is reused, like
+  the application's core, while nothing it was built from has changed.
+- The extension's executable links `libsbcl.a`. That needs an SBCL built
+  `--with-sb-linkable-runtime`; any other is refused before anything is
+  dumped. See [An SBCL that can be linked](#an-sbcl-that-can-be-linked).
+- Generated glue defines a C variable for each export -- named as SBCL names an
+  alien, `render-png` becoming `render_png`, or `("c_name" "pkg::sym")` -- and
+  `int asdf_macos_app_start_lisp(void)`, which loads the core the first time it
+  is called and answers 0 once Lisp is running. Call it before an export.
+  Exports may then be called from any thread; SBCL adopts the thread.
+- `:header` is a C header declaring them, for Swift to import:
+
+  ```c
+  int asdf_macos_app_start_lisp(void);
+  extern int (*wpg_render_png)(unsigned char *data, int length, int side,
+                               unsigned char **out, int *out_length);
+  ```
+
+  Objective-C sources declare them themselves.
+- A core with exports has no toplevel, so the build makes UIOP's restore hooks
+  SBCL init hooks instead; `asdf-macos-app:bundle-root` is the `.appex`.
+- The core runs in the extension's sandbox: it cannot write `/tmp`, and it
+  cannot read the application's files, `Frameworks/` included, so foreign
+  libraries the image uses are not available there.
+- The extension is signed with the keys an SBCL needs under the hardened
+  runtime, as well as the sandbox.
+
+**Extensions** are built with the command line tools, no Xcode project:
+`swiftc -parse-as-library -application-extension` (or `clang -fobjc-arc
+-fapplication-extension` for `.m` sources), linked with `NSExtensionMain` as
+the entry point. Each gets an `Info.plist` with `CFBundlePackageType` `XPC!`,
+the application's version strings (the system ignores an extension whose
+versions differ), `<bundle-identifier>.<Name>` as its identifier unless
+`:identifier` is given, and an `NSExtension` dictionary of `:extension-point`,
+`:principal-class` and `:attributes`. The name is also the Swift module, so a
+Swift `:principal-class` without a dot is qualified with it. `:info-plist` is
+merged over the generated keys, as for the application. Entitlements default to
+`:sandbox`; an extension must be sandboxed.
+
+**Plug-ins** are bundles built elsewhere, copied with `ditto` and signed again
+with the bundle's identity. `:entitlements` defaults to `:sandbox`;
+`:preserve` keeps the ones the plug-in was signed with.
+
+Entitlements, for all three, are `nil`, `:sandbox`, `:inherit`,
+`:sbcl-default`, `:preserve` (plug-ins), a pathname, or a plist-DSL `(:dict ...)`.
+
+After building, run the application once so that LaunchServices registers its
+extensions; `pluginkit -m -v -p com.apple.quicklook.preview` lists what is
+registered, and `qlmanage -r` resets Quick Look's cache.
+
+### An SBCL that can be linked
+
+`:lisp` extensions and `:bundle-runtime-frameworks` link SBCL's runtime into a
+new executable, so they need the runtime as a library. asdf-macos-app does not
+build SBCL; it uses the one running the build, and that SBCL must have been
+built with
+
+```sh
+sh make.sh --with-sb-linkable-runtime    # then sh install.sh
+```
+
+which installs `libsbcl.a` beside `sbcl.core` and `sbcl.mk`, in
+`(sb-int:sbcl-homedir-pathname)`. Every SBCL installs `sbcl.mk`; in one built
+this way its `LIBSBCL` names the library, and `LIBS` the system libraries to
+link with it. The build reads `sbcl.mk` and checks that the library is there,
+so `ls` of that directory is enough to tell. A packaged SBCL may well be built
+without the option; check before relying on one.
+
+A project can keep such an SBCL to itself rather than change the one in
+`PATH`: the WPG Browser's Makefile has a `make sbcl` target that downloads a
+release's source and builds it into `./local/sbcl/`, and then uses it.
+Give such an SBCL a fasl cache of its own (`asdf:initialize-output-translations`)
+if another SBCL of the same version is around: ASDF names its cache by version
+and platform only, and builds with different options reject each other's
+fasls. The child Lisp that dumps the image already keeps a cache for each SBCL
+installation.
 
 ## Runtime API
 
@@ -199,9 +366,11 @@ the hardened runtime:
 
 Nested code is signed innermost first, then the bundle — `--deep` is deprecated
 by Apple. "Nested code" is not just `Frameworks/*.dylib`: it covers dylibs in
-subdirectories, `.framework` and `.xpc` bundles signed as units rather than
-walked into, helper executables sitting beside the main one in
-`Contents/MacOS`, and login items under `Contents/Library`. The build then runs
+subdirectories, `.framework`, `.xpc` and `.appex` bundles signed as units
+rather than walked into, helper executables sitting beside the main one in
+`Contents/MacOS`, plug-ins and extensions in `Contents/PlugIns`, and login items
+under `Contents/Library`. Helpers, plug-ins and extensions are signed with
+their own entitlements; other nested code with none. The build then runs
 `codesign --verify --deep --strict` and fails loudly if that does not pass.
 
 `:bundle-resources` destinations are checked before anything is copied: they

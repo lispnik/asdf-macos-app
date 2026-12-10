@@ -17,6 +17,7 @@
                              (:file "bundle")
                              (:file "foreign")
                              (:file "sign")
+                             (:file "extensions")
                              (:file "op"))))
   :in-order-to ((test-op (test-op "asdf-macos-app/tests"))))
 
@@ -28,6 +29,7 @@
                 :components ((:file "framework")
                              (:file "unit")
                              (:file "build")
+                             (:file "extensions")
                              (:module "fixture"
                               :components ((:static-file "macos-app-test-fixture.asd")
                                            (:static-file "main.lisp"))))))

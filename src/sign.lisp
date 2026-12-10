@@ -23,14 +23,31 @@
          (lint-plist (write-plist +sbcl-entitlements+ p))
          p)))))
 
-(defun codesign (path identity &key entitlements hardened (timestamp t))
+(defun codesign (path identity &key entitlements hardened (timestamp t) identifier)
+  "Sign PATH.  ENTITLEMENTS is a file, :PRESERVE to keep the ones it is signed
+with already, or NIL for none."
   (run (append (list "/usr/bin/codesign" "--force" "--sign" identity)
                (when hardened '("--options" "runtime"))
                ;; ad-hoc signatures cannot be timestamped
                (when (and timestamp (not (string= identity "-"))) '("--timestamp"))
-               (when entitlements
-                 (list "--entitlements" (uiop:native-namestring entitlements)))
+               (when identifier (list "--identifier" identifier))
+               (cond ((eq entitlements :preserve)
+                      '("--preserve-metadata=entitlements"))
+                     (entitlements
+                      (list "--entitlements" (uiop:native-namestring entitlements))))
                (list (string-right-trim "/" (uiop:native-namestring path))))))
+
+(defun codesign-nested (path identity entitlements &key hardened identifier)
+  "Sign nested code with ENTITLEMENTS, a form ENTITLEMENTS-FORM answers: a DSL
+form is written to a temporary file for codesign and removed afterwards, so
+that it is not left in the bundle as an unsealed file."
+  (if (and (consp entitlements) (eq (car entitlements) :dict))
+      (uiop:with-temporary-file (:pathname file :type "plist" :keep nil)
+        (lint-plist (write-plist entitlements file))
+        (codesign path identity :entitlements file :hardened hardened
+                                :identifier identifier))
+      (codesign path identity :entitlements entitlements :hardened hardened
+                              :identifier identifier)))
 
 (defparameter +code-bundle-types+ '("framework" "xpc" "app" "appex" "bundle")
   "Directory extensions that codesign treats as a unit rather than walking.")
@@ -72,6 +89,12 @@ executables beside the main one, and login items all count as nested code."
                                      (member (file-namestring path) skip
                                              :test #'equal))
                                    (uiop:directory-files (macos-dir spec)))
+                        (collect-nested-code (plugins-dir spec))
+                        ;; inside an extension, which is otherwise signed as
+                        ;; one item; deeper, so signed before it
+                        (loop for helper in (spec-helpers spec)
+                              when (helper-in helper)
+                                append (helper-paths spec helper))
                         (collect-nested-code
                          (uiop:subpathname (contents-dir spec) "Library/")))))
     ;; deepest first, so an enclosing bundle is signed after its contents
@@ -87,9 +110,12 @@ executables beside the main one, and login items all count as nested code."
       (let* ((adhoc (string= identity "-"))
              (hardened (and (spec-hardened-runtime-p spec) (not adhoc)))
              (ent (entitlements-file spec)))
-        ;; nested code: no entitlements, signed innermost first
+        ;; nested code, innermost first: helpers, plug-ins and extensions with
+        ;; entitlements of their own, the rest with none
         (dolist (path (nested-code-paths spec))
-          (codesign path identity :hardened hardened))
+          (multiple-value-bind (entitlements identifier) (nested-signing spec path)
+            (codesign-nested path identity entitlements
+                             :hardened hardened :identifier identifier)))
         ;; the bundle itself signs Contents/MacOS/<exe>
         (codesign (spec-root spec) identity
                   :entitlements ent

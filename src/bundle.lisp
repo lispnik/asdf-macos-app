@@ -32,7 +32,10 @@
   signing-identity                      ; NIL, "-", or "Developer ID Application: ..."
   (entitlements :sbcl-default)          ; :sbcl-default | pathname | NIL
   (hardened-runtime-p t)
-  compression)                          ; NIL, T, or 0-22 for zstd
+  compression                           ; NIL, T, or 0-22 for zstd
+  helpers                               ; HELPER-SPECs: more runtimes in MacOS/
+  plugins                               ; PLUGIN-SPECs: built bundles for PlugIns/
+  extensions)                           ; EXTENSION-SPECs: .appex built from sources
 
 (defun sanitize-version (version &optional what)
   "Apple accepts one to three period-separated integers and nothing else, so
@@ -54,6 +57,7 @@ notarytool. Reduce to the leading numeric components."
 (defun macos-dir     (spec) (uiop:subpathname (contents-dir spec) "MacOS/"))
 (defun resources-dir (spec) (uiop:subpathname (contents-dir spec) "Resources/"))
 (defun frameworks-dir(spec) (uiop:subpathname (contents-dir spec) "Frameworks/"))
+(defun plugins-dir   (spec) (uiop:subpathname (contents-dir spec) "PlugIns/"))
 
 (defun executable-path (spec)
   (uiop:subpathname (macos-dir spec) (spec-executable-name spec)))
@@ -100,6 +104,39 @@ an ordinary resource rather than trying to sign as code."
 
 (defun foreign-manifest-path (spec)
   (uiop:subpathname (resources-dir spec) "foreign-libraries.sexp"))
+
+;;; What goes beside the application's own code; see extensions.lisp.
+
+(defstruct (helper-spec (:conc-name helper-))
+  name                                  ; Contents/MacOS/<name>
+  entry-point                           ; string or symbol, as :ENTRY-POINT
+  (entitlements :inherit)
+  log-p                                 ; redirect its stdio to the app's log
+  identifier                            ; codesign identifier, or NIL
+  in)                                   ; names of extensions or plug-ins it goes
+                                        ; in; NIL for the application's MacOS/
+
+(defstruct (plugin-spec (:conc-name plugin-))
+  source                                ; a built bundle directory
+  (entitlements :sandbox))
+
+(defstruct (extension-spec (:conc-name extension-))
+  name                                  ; <name>.appex, its executable and module
+  sources                               ; .swift or .m files
+  point                                 ; NSExtensionPointIdentifier
+  class                                 ; NSExtensionPrincipalClass, as given
+  attributes                            ; NSExtensionAttributes, a DSL dict
+  given-identifier                      ; CFBundleIdentifier, or NIL for <app>.<name>
+  frameworks                            ; to link against, beyond Foundation
+  minimum-system-version                ; or NIL for the application's
+  info-plist                            ; alist merged over the generated keys
+  (entitlements :sandbox)
+  lisp)                                 ; a LISP-SPEC when Lisp runs in its process
+
+(defstruct (lisp-spec (:conc-name lisp-))
+  exports                               ; (("c_name" . "package::symbol") ...)
+  header                                ; for Swift sources to import, or NIL
+  (dynamic-space-size "512MB"))
 
 ;;; ------------------------------------------------------------------
 
