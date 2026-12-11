@@ -211,14 +211,17 @@ bound."
     (:dumping-image   . "dumping the executable"))
   "What each phase means, for the parent's error message.")
 
-(defun child-fasl-cache (&key (home (sb-int:sbcl-homedir-pathname)))
+(defun child-fasl-cache (&key (lisp (child-lisp)))
   "Where the child compiles to: beside ASDF's usual cache, but not in it, and
 apart for each SBCL installation.  ASDF names a cache by version and platform
 only, and two builds of one version -- one with --with-sb-safepoint, one
---with-sb-linkable-runtime, say -- reject each other's fasls."
-  (uiop:xdg-cache-home "common-lisp/asdf-macos-app-child/"
-                       (format nil "~(~36r~)/"
-                               (sxhash (if home (uiop:native-namestring home) "")))))
+--with-sb-linkable-runtime, say -- reject each other's fasls.  Keyed on LISP,
+the child's runtime, by its real path: Homebrew's bin/sbcl is a link into a
+directory of the version's own."
+  (let ((real (or (ignore-errors (uiop:truenamize (uiop:parse-native-namestring lisp))) lisp)))
+    (uiop:xdg-cache-home "common-lisp/asdf-macos-app-child/"
+                         (format nil "~(~36r~)/"
+                                 (sxhash (if real (uiop:native-namestring real) ""))))))
 
 (defun cl-user-symbol (name)
   "Symbols in the bootstrap must be readable by the child before any of our
@@ -538,21 +541,43 @@ it may be used again, on the same terms as CURRENT-IMAGE."
            (stamp (and previous (uiop:safe-file-write-date previous))))
       (when (and stamp
                  (> stamp (newest-input-date system))
+                 (foreign-libraries-current-p
+                  (uiop:merge-pathnames* +foreign-manifest-name+ previous)
+                  stamp)
                  (core-from-this-sbcl-p previous))
         previous))))
 
 (defun library-core (system spec)
-  "The library core, at LIBRARY-CORE-PATH: dumped afresh, or a clone of the
-last build's when that one is current."
+  "The library core, at LIBRARY-CORE-PATH, and its manifest at
+LIBRARY-MANIFEST-PATH: dumped afresh, or a clone of the last build's when that
+one is current."
   (let ((previous (current-library-core system spec))
         (path (library-core-path spec)))
     (ensure-directories-exist path)
-    (if previous
-        (progn (clone-file previous path)
-               (format *standard-output* "~&; library core is current, reusing it~%")
-               path)
-        (dump-in-child system spec :operation 'asdf::macos-app-library-image-op
-                                   :output path))))
+    (cond (previous
+           (clone-file previous path)
+           (uiop:copy-file (uiop:merge-pathnames* +foreign-manifest-name+ previous)
+                           (library-manifest-path spec))
+           (format *standard-output* "~&; library core is current, reusing it~%")
+           path)
+          (t
+           (check-core-build-id
+            (dump-in-child system spec :operation 'asdf::macos-app-library-image-op
+                                       :output path))))))
+
+(defun check-core-build-id (core)
+  "Refuse CORE, freshly dumped by the child, unless this SBCL could have dumped
+it.  The child is *CHILD-LISP* or $SBCL when either is set, and the runtime
+beside its core -- and libsbcl.a, linked into an extension -- is this SBCL's;
+a core from another build of SBCL starts under neither, and would be found
+out first at launch."
+  (unless (core-from-this-sbcl-p core)
+    (barf "The core ~a was dumped by ~a, which is not this SBCL's build (~a): ~
+           it would not start under this SBCL's runtime.  Build with the SBCL ~
+           that is to dump the image, or leave MACOS-APP:*CHILD-LISP* and $SBCL ~
+           unset."
+          (uiop:native-namestring core) (child-lisp) (running-build-id)))
+  core)
 
 (defun reuse-image (spec previous)
   (let ((core (core-path spec)))
@@ -603,6 +628,16 @@ last build's when that one is current."
                               (list (car export) symbol)))
                           (library-exports spec))))
     (ensure-directories-exist out)
+    ;; As the image op does, and for the same reason: the core reopens what is
+    ;; open now, and must find each extension's own copy -- the extension's
+    ;; executable is in its Contents/MacOS/, so @executable_path/../Frameworks/
+    ;; is the extension's, which RELOCATE-FOREIGN-LIBRARIES fills from this
+    ;; manifest.
+    (let ((libraries (write-foreign-manifest spec (spec-foreign-libraries spec)
+                                             :path (library-manifest-path spec))))
+      (when (macos-p)
+        (loop for (old . new) in (repoint-shared-objects libraries)
+              do (note "~a will be opened as ~a" old new))))
     (setf *app-name* (spec-name spec)
           *log-to-file* nil)
     ;; A core with exports has no toplevel: SBCL runs its init hooks and
@@ -846,7 +881,9 @@ what lets the runtime find its core with no arguments; see CORE-LINK-PATH."
     ;; Before the dump, which takes a while: a clash fails at once, and so
     ;; does an SBCL with no runtime for Lisp-running extensions to link.
     (check-helper-names spec)
+    (check-nested-bundle-names spec)
     (when (lisp-extensions spec)
+      (library-exports spec)
       (libsbcl-path))
     (setf (spec-root spec) staging)
     (let ((committed nil))
@@ -861,7 +898,7 @@ what lets the runtime find its core with no arguments; see CORE-LINK-PATH."
            (install-contribs spec)
            (if previous
                (reuse-image spec previous)
-               (dump-in-child s spec))
+               (check-core-build-id (dump-in-child s spec)))
            (install-runtime spec)
            (install-plugins spec)
            (build-extensions spec)

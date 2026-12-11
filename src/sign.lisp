@@ -62,15 +62,50 @@ that it is not left in the bundle as an unsealed file."
 (defun path-depth (path)
   (length (pathname-directory (uiop:ensure-directory-pathname path))))
 
+(defun bundle-executable-name (bundle)
+  "CFBundleExecutable from BUNDLE's Contents/Info.plist, or NIL."
+  (let ((plist (uiop:subpathname bundle "Contents/Info.plist")))
+    (when (probe-file plist)
+      (multiple-value-bind (out err code)
+          (run (list "/usr/bin/plutil" "-extract" "CFBundleExecutable" "raw" "-o" "-"
+                     (uiop:native-namestring plist))
+               :ignore-error-status t)
+        (declare (ignore err))
+        (and (zerop code) (string-trim '(#\Newline #\Space) out))))))
+
+(defparameter +nested-code-directories+
+  '("Frameworks/" "PlugIns/" "XPCServices/" "Helpers/" "Library/")
+  "Where in a bundle's Contents/ code of its own may be nested.")
+
+(defun collect-bundle-contents (bundle)
+  "The code nested inside BUNDLE, which codesign does not sign when it signs
+BUNDLE: what is in its Contents/MacOS/ besides its own executable and the core
+link, and what is under the directories nested code goes in."
+  (let ((contents (uiop:subpathname bundle "Contents/")))
+    (when (uiop:directory-exists-p contents)
+      ;; With no Info.plist to say, the executable is named as the bundle is.
+      (let ((skip (list (or (bundle-executable-name bundle)
+                            (pathname-name (car (last (pathname-directory bundle)))))
+                        +core-name+)))
+        (append (remove-if (lambda (path)
+                             (member (file-namestring path) skip :test #'equal))
+                           (let ((macos (uiop:subpathname contents "MacOS/")))
+                             (and (uiop:directory-exists-p macos)
+                                  (uiop:directory-files macos))))
+                (loop for sub in +nested-code-directories+
+                      append (collect-nested-code (uiop:subpathname contents sub))))))))
+
 (defun collect-nested-code (directory)
-  "Signable items under DIRECTORY. A .framework or .xpc is one item; anything
-else is descended into."
+  "Signable items under DIRECTORY.  A bundle is one item, and the code nested
+inside it more; anything else is descended into.  An .appex from Xcode may
+carry frameworks of its own, signed with another identity, and re-signing the
+.appex alone leaves them so -- which notarization refuses."
   (let ((directory (uiop:ensure-directory-pathname directory)))
     (when (uiop:directory-exists-p directory)
       (append (uiop:directory-files directory)
               (loop for d in (uiop:subdirectories directory)
                     append (if (code-bundle-directory-p d)
-                               (list d)
+                               (cons d (collect-bundle-contents d))
                                (collect-nested-code d)))))))
 
 (defun nested-code-paths (spec)
@@ -89,12 +124,9 @@ executables beside the main one, and login items all count as nested code."
                                      (member (file-namestring path) skip
                                              :test #'equal))
                                    (uiop:directory-files (macos-dir spec)))
+                        ;; with what is inside each: helpers and the libraries
+                        ;; they open, a plug-in's own frameworks
                         (collect-nested-code (plugins-dir spec))
-                        ;; inside an extension, which is otherwise signed as
-                        ;; one item; deeper, so signed before it
-                        (loop for helper in (spec-helpers spec)
-                              when (helper-in helper)
-                                append (helper-paths spec helper))
                         (collect-nested-code
                          (uiop:subpathname (contents-dir spec) "Library/")))))
     ;; deepest first, so an enclosing bundle is signed after its contents

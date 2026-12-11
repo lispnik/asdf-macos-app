@@ -125,6 +125,19 @@ name: wpg-browser::wpg-render-png is wpg_render_png."
   (let ((name (subseq symbol-name (1+ (or (position #\: symbol-name :from-end t) -1)))))
     (substitute #\_ #\- (string-downcase name))))
 
+(defun size-argument-p (string)
+  "Whether STRING is a size the SBCL runtime accepts, as its parse_size_arg
+does: a positive number of megabytes, or one followed by KB, MB, GB or TB (or
+KiB ...), in any case.  The runtime refuses anything else with lose(), and
+in an extension that is the first time Lisp is started."
+  (and (stringp string)
+       (let ((end (or (position-if-not #'digit-char-p string) (length string))))
+         (and (plusp end)
+              (plusp (parse-integer string :end end))
+              (member (subseq string end)
+                      '("" "KB" "KIB" "MB" "MIB" "GB" "GIB" "TB" "TIB")
+                      :test #'string-equal)))))
+
 (defun parse-lisp (name lisp base)
   "An extension's :LISP, (:EXPORTS (...) [:HEADER H] [:DYNAMIC-SPACE-SIZE S]).
 An export is \"package::symbol\", or (\"c_name\" \"package::symbol\"), naming
@@ -147,9 +160,9 @@ something DEFINE-ALIEN-CALLABLE defined."
                     exports)))
       (when (find "asdf_macos_app_start_lisp" exports :key #'car :test #'string=)
         (barf "Extension ~s: asdf_macos_app_start_lisp is the glue's own." name))
-      (unless (and (stringp dynamic-space-size)
-                   (every (lambda (c) (or (digit-char-p c) (find c "KMGB"))) dynamic-space-size))
-        (barf "Extension ~s: :DYNAMIC-SPACE-SIZE is a string such as \"512MB\"." name))
+      (unless (size-argument-p dynamic-space-size)
+        (barf "Extension ~s: :DYNAMIC-SPACE-SIZE is a string such as \"512MB\", not ~s."
+              name dynamic-space-size))
       (make-lisp-spec :exports exports
                       :header (and header (merge-pathnames header base))
                       :dynamic-space-size dynamic-space-size))))
@@ -215,6 +228,13 @@ something DEFINE-ALIEN-CALLABLE defined."
                                   (format nil "Contents/MacOS/~a" (helper-name helper))))
               (helper-in helper))
       (list (uiop:subpathname (macos-dir spec) (helper-name helper)))))
+
+(defun helper-bundle-roots (spec)
+  "The roots of the nested bundles some helper goes in, once each."
+  (remove-duplicates (loop for helper in (spec-helpers spec)
+                           append (mapcar (lambda (name) (nested-bundle-root spec name))
+                                          (helper-in helper)))
+                     :test #'same-directory-p))
 
 (defun clone-file (from to)
   "Copy FROM to TO as an APFS clone where the volume can, which shares FROM's
@@ -360,15 +380,31 @@ installed by an SBCL built --with-sb-linkable-runtime, and named in sbcl.mk."
       (barf "An extension with :LISP links SBCL's runtime, and this SBCL has none to ~
              link~@[ in ~a~]: rebuild SBCL with --with-sb-linkable-runtime."
             (and home (uiop:native-namestring home))))
+    ;; The core the extension loads is this SBCL's -- a freshly dumped core is
+    ;; refused otherwise, see CHECK-CORE-BUILD-ID -- and starts only under a
+    ;; runtime with the same build ID.  A libsbcl.a left over from another
+    ;; build of SBCL in the same home would link, and fail at the first call.
+    (let ((id (running-build-id)))
+      (unless (and id (file-contains-octets-p path (map '(vector (unsigned-byte 8))
+                                                        #'char-code id)))
+        (barf "~a is not from this SBCL's build (~a); a core dumped here would ~
+               refuse to start under it."
+              (uiop:native-namestring path) id)))
     (values path (words (or (cdr (assoc "LIBS" vars :test #'string=)) "")))))
 
-(defun lisp-glue-source (lisp)
-  "C that defines what the core fills in -- a variable for each export -- and
+(defun lisp-glue-source (lisp &optional (exports (lisp-exports lisp)))
+  "C that defines what the core fills in -- a variable for each of EXPORTS --
+and
 asdf_macos_app_start_lisp(), which loads the core once and answers 0, or not
 0 if it could not.  The core is the extension's own Resources/sbcl.core: the
 sandbox lets an extension read its own bundle and not the application's.
 --disable-ldb, so that a fatal error ends the process rather than waiting at
-SBCL's low-level debugger for input that will never come."
+SBCL's low-level debugger for input that will never come.
+
+EXPORTS is every export of the core, not only LISP's own: the extensions share
+one core, and as it starts it writes each of its exports into the variable of
+that name.  A variable this extension did not define is no variable at all,
+and the write to it faults inside initialize_lisp."
   (with-output-to-string (s)
     (format s "/* Written by asdf-macos-app.  Do not edit. */~%~
                #include <CoreFoundation/CoreFoundation.h>~%~
@@ -377,7 +413,7 @@ SBCL's low-level debugger for input that will never come."
                extern int initialize_lisp(int argc, char *argv[], char *envp[]);~%~
                extern char **environ;~%~%~
                /* Set by the core as it starts: :CALLABLE-EXPORTS. */~%")
-    (dolist (export (lisp-exports lisp))
+    (dolist (export exports)
       (format s "void *~a;~%" (car export)))
     (format s "~%static int lisp_status = -1;~%~%~
                int asdf_macos_app_start_lisp(void) {~%~
@@ -443,7 +479,7 @@ is the object LISP-GLUE-SOURCE compiled to, for an extension running Lisp."
   "Write and compile the extension's glue to OBJECT, outside the bundle."
   (uiop:with-temporary-file (:pathname source :type "c" :keep nil
                              :stream out :direction :output)
-    (write-string (lisp-glue-source (extension-lisp extension)) out)
+    (write-string (lisp-glue-source (extension-lisp extension) (library-exports spec)) out)
     :close-stream
     (run (list "/usr/bin/xcrun" "clang" "-O2" "-c" "-fblocks"
                "-arch" (host-architecture)
@@ -480,10 +516,16 @@ is the object LISP-GLUE-SOURCE compiled to, for an extension running Lisp."
 
 (defun library-exports (spec)
   "Every extension's exports, (\"c_name\" . \"package::symbol\"), once each:
-the extensions share one core."
-  (remove-duplicates (loop for extension in (lisp-extensions spec)
-                           append (lisp-exports (extension-lisp extension)))
-                     :test #'equal))
+the extensions share one core.  One C name for two symbols is refused: the core
+would fill the one variable twice, and whichever came last would be called."
+  (let ((exports (remove-duplicates (loop for extension in (lisp-extensions spec)
+                                          append (lisp-exports (extension-lisp extension)))
+                                    :test #'equal :from-end t)))
+    (loop for (export . rest) on exports
+          for clash = (find (car export) rest :key #'car :test #'string=)
+          when clash
+            do (barf "The export ~a is both ~a and ~a." (car export) (cdr export) (cdr clash)))
+    exports))
 
 (defun library-core-path (spec)
   "Where the library core is put down while the bundle is assembled, before it
@@ -500,8 +542,12 @@ goes into the extensions."
 
 (defun install-library-cores (spec core)
   "Give each extension running Lisp the library CORE, as its Resources/sbcl.core:
-moved into the first, and cloned from it into the rest."
-  (let ((first-core nil))
+moved into the first, and cloned from it into the rest.  The manifest of the
+libraries it had open goes beside each, for RELOCATE-FOREIGN-LIBRARIES to copy
+them into that extension's Frameworks/, and for the next build to tell whether
+the core may be used again."
+  (let ((first-core nil)
+        (manifest (library-manifest-path spec)))
     (dolist (extension (lisp-extensions spec))
       (let ((destination (extension-core-path spec extension)))
         (ensure-directories-exist destination)
@@ -509,13 +555,30 @@ moved into the first, and cloned from it into the rest."
             (clone-file first-core destination)
             (progn (run (list "/bin/mv" (uiop:native-namestring core)
                               (uiop:native-namestring destination)))
-                   (setf first-core destination)))))))
+                   (setf first-core destination)))
+        (when (probe-file manifest)
+          (uiop:copy-file manifest (uiop:merge-pathnames* +foreign-manifest-name+ destination)))))
+    (when (probe-file manifest)
+      (delete-file manifest))))
 
-(defun build-extensions (spec)
+(defun check-nested-bundle-names (spec)
+  "Refuse two extensions of one name, and an extension with a plug-in's: both
+go in Contents/PlugIns/, and the second would be written over the first."
   (let ((names (mapcar #'extension-name (spec-extensions spec))))
     (dolist (name names)
       (when (> (count name names :test #'string=) 1)
         (barf "Two extensions are called ~s." name))))
+  (dolist (extension (spec-extensions spec))
+    (dolist (plugin (spec-plugins spec))
+      (when (same-directory-p (extension-root spec extension)
+                              (plugin-destination spec plugin))
+        (barf "The extension ~s and the plug-in ~a would both be ~a.appex."
+              (extension-name extension)
+              (uiop:native-namestring (plugin-source plugin))
+              (extension-name extension))))))
+
+(defun build-extensions (spec)
+  (check-nested-bundle-names spec)
   (dolist (extension (spec-extensions spec))
     (build-extension spec extension)))
 
@@ -552,4 +615,11 @@ code -- libraries, frameworks -- has none."
           (values (entitlements-form (extension-entitlements extension)
                                      :sbcl (and (extension-lisp extension) t))
                   nil))))
+    ;; Code inside a plug-in built elsewhere keeps the entitlements it was
+    ;; built with: an XPC service in an Xcode .appex has its own.
+    (let ((native (uiop:native-namestring path)))
+      (dolist (plugin (spec-plugins spec))
+        (when (uiop:string-prefix-p (uiop:native-namestring (plugin-destination spec plugin))
+                                    native)
+          (return-from nested-signing (values :preserve nil)))))
     (values nil nil)))

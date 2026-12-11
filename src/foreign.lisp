@@ -39,7 +39,7 @@
                                     (uiop:native-namestring truename))))))
                           (funcall lister :loaded-only t))))))))
 
-(defun write-foreign-manifest (spec extra)
+(defun write-foreign-manifest (spec extra &key (path (foreign-manifest-path spec)))
   (let ((libs (remove-duplicates
                (remove-if #'system-library-p
                           (append (mapcar (lambda (x)
@@ -49,8 +49,8 @@
                                           extra)
                                   (loaded-foreign-libraries)))
                :test #'string=)))
-    (ensure-directories-exist (foreign-manifest-path spec))
-    (with-open-file (s (foreign-manifest-path spec)
+    (ensure-directories-exist path)
+    (with-open-file (s path
                        :direction :output :if-exists :supersede)
       (with-standard-io-syntax
         (let ((*package* (find-package :keyword)))
@@ -58,8 +58,8 @@
           (terpri s))))
     libs))
 
-(defun read-foreign-manifest (spec)
-  (let ((p (foreign-manifest-path spec)))
+(defun read-foreign-manifest (spec &key (path (foreign-manifest-path spec)))
+  (let ((p path))
     (when (probe-file p)
       (with-open-file (s p)
         (with-standard-io-syntax
@@ -217,16 +217,34 @@ ORIGIN is the Mach-O file that referenced NAME; its LC_RPATH entries are what
 
 (defun relocate-foreign-libraries (spec)
   "Copy every recorded dylib (and its dependencies) into Contents/Frameworks
-and rewrite their ids and cross-references to @loader_path."
-  (unless (macos-p)
-    (let ((roots (read-foreign-manifest spec)))
+and rewrite their ids and cross-references to @loader_path.
+
+Then the same for each nested bundle that runs Lisp: a helper inside an
+extension, whose core opens the application's libraries as
+@executable_path/../Frameworks/ -- the extension's Contents/Frameworks, its
+sandbox letting it read nothing of the application's -- and an extension
+running Lisp, whose core opens those its manifest names the same way."
+  (let ((roots (read-foreign-manifest spec)))
+    (unless (macos-p)
       (when roots
-        (note "not on macOS: ~d foreign librar~:@p left unbundled" (length roots))))
-    (return-from relocate-foreign-libraries nil))
+        (note "not on macOS: ~d foreign librar~:@p left unbundled" (length roots)))
+      (return-from relocate-foreign-libraries nil))
+    (prog1 (relocate-libraries roots (frameworks-dir spec))
+      (dolist (root (helper-bundle-roots spec))
+        (relocate-libraries roots (uiop:subpathname root "Contents/Frameworks/")))
+      (dolist (extension (lisp-extensions spec))
+        (let ((root (extension-root spec extension)))
+          (relocate-libraries
+           (read-foreign-manifest
+            spec :path (uiop:subpathname root (format nil "Contents/Resources/~a"
+                                                      +foreign-manifest-name+)))
+           (uiop:subpathname root "Contents/Frameworks/")))))))
+
+(defun relocate-libraries (roots dest)
+  "Copy ROOTS, the libraries a manifest names, and what they depend on into
+DEST, and rewrite their ids and cross-references to @loader_path."
   (let* ((*rpath-cache* (make-hash-table :test #'equal))
-         (roots (read-foreign-manifest spec))
          (all (and roots (transitive-libraries roots)))
-         (dest (frameworks-dir spec))
          (basenames (make-hash-table :test #'equal)))
     (when all
       (ensure-directories-exist dest)

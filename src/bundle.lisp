@@ -102,8 +102,16 @@ an ordinary resource rather than trying to sign as code."
 (defun info-plist-path (spec)
   (uiop:subpathname (contents-dir spec) "Info.plist"))
 
+(defparameter +foreign-manifest-name+ "foreign-libraries.sexp"
+  "The libraries a core had open when it was dumped, in the Resources/ beside it.")
+
 (defun foreign-manifest-path (spec)
-  (uiop:subpathname (resources-dir spec) "foreign-libraries.sexp"))
+  (uiop:subpathname (resources-dir spec) +foreign-manifest-name+))
+
+(defun library-manifest-path (spec)
+  "The library core's manifest, while the bundle is assembled; see
+LIBRARY-CORE-PATH."
+  (uiop:subpathname (resources-dir spec) "library-foreign-libraries.sexp"))
 
 ;;; What goes beside the application's own code; see extensions.lisp.
 

@@ -223,7 +223,11 @@ application's.
   so a helper an extension starts must be inside the extension. Each such
   extension gets a copy of the core in its `Contents/Resources/`, made as an
   APFS clone: it shares the original's blocks, so it takes no more disk, though
-  an archive of the bundle (a zip, a disk image) carries each copy in full. A helper's output is not redirected to the log unless it has
+  an archive of the bundle (a zip, a disk image) carries each copy in full.
+  The foreign libraries the core had open are copied into the extension's own
+  `Contents/Frameworks/` too, where the core reopens them from.
+
+  A helper's output is not redirected to the log unless it has
 `:log t`: its standard output is usually how it answers.
 
 - Start a helper with **`--noinform` as its first argument**. A core, unlike an
@@ -283,8 +287,13 @@ application's.
 - A core with exports has no toplevel, so the build makes UIOP's restore hooks
   SBCL init hooks instead; `asdf-macos-app:bundle-root` is the `.appex`.
 - The core runs in the extension's sandbox: it cannot write `/tmp`, and it
-  cannot read the application's files, `Frameworks/` included, so foreign
-  libraries the image uses are not available there.
+  cannot read the application's files, `Frameworks/` included.  The foreign
+  libraries it had open when it was dumped are copied into the extension's own
+  `Contents/Frameworks/`, and reopened from there.
+- Every `:lisp` extension shares the one core, so the C names of their exports
+  must not clash: one C name for two Lisp functions is refused.
+  `:dynamic-space-size` is checked as the runtime would: a number, then
+  `KB`, `MB`, `GB` or `TB`, or nothing for megabytes.
 - The extension is signed with the keys an SBCL needs under the hardened
   runtime, as well as the sandbox.
 
@@ -302,7 +311,10 @@ merged over the generated keys, as for the application. Entitlements default to
 
 **Plug-ins** are bundles built elsewhere, copied with `ditto` and signed again
 with the bundle's identity. `:entitlements` defaults to `:sandbox`;
-`:preserve` keeps the ones the plug-in was signed with.
+`:preserve` keeps the ones the plug-in was signed with. Code nested inside a
+plug-in -- its frameworks, dylibs and XPC services -- is signed again first,
+keeping its own entitlements. A plug-in may not have an extension's name: both
+would be `Contents/PlugIns/<name>.appex`.
 
 Entitlements, for all three, are `nil`, `:sandbox`, `:inherit`,
 `:sbcl-default`, `:preserve` (plug-ins), a pathname, or a plist-DSL `(:dict ...)`.
@@ -337,6 +349,12 @@ if another SBCL of the same version is around: ASDF names its cache by version
 and platform only, and builds with different options reject each other's
 fasls. The child Lisp that dumps the image already keeps a cache for each SBCL
 installation.
+
+The child that dumps the image must be the same build of SBCL as the one
+running the build: the runtime put beside the core is the running SBCL's, and
+so is the `libsbcl.a` an extension links. A core from another build (through
+`macos-app:*child-lisp*` or `$SBCL`), or a `libsbcl.a` from one, is refused
+when the bundle is built rather than at launch.
 
 ## Runtime API
 

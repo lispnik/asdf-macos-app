@@ -155,6 +155,10 @@
       ;; the extension is signed as a unit, with its entitlements
       (is (member "Preview.appex" names :test #'equal))
       (is (not (member "Preview" names :test #'equal)))
+      ;; and what is inside it is signed too, before it
+      (is (member "libx.dylib" names :test #'equal))
+      (is (< (position "libx.dylib" names :test #'equal)
+             (position "Preview.appex" names :test #'equal)))
       (let ((appex (find "Preview.appex" paths :key (lambda (p) (first (basenames (list p))))
                                                    :test #'equal)))
         (is (assoc "com.apple.security.app-sandbox"
@@ -163,6 +167,37 @@
         (multiple-value-bind (entitlements identifier) (app::nested-signing spec helper)
           (is (assoc "com.apple.security.inherit" (cdr entitlements) :test #'equal))
           (is= "com.example.s.render" identifier))))))
+
+(deftest code-inside-a-plugin-keeps-its-entitlements
+  (with-scratch-bundle (spec
+                        "Contents/MacOS/scratch"
+                        "Contents/PlugIns/Other.appex/Contents/MacOS/Other"
+                        "Contents/PlugIns/Other.appex/Contents/XPCServices/S.xpc/Contents/MacOS/S"
+                        "Contents/PlugIns/Other.appex/Contents/Frameworks/libx.dylib")
+    (setf (app::spec-plugins spec)
+          (list (app::parse-plugin "/elsewhere/Other.appex" #p"/")))
+    (let* ((paths (app::nested-code-paths spec))
+           (names (basenames paths)))
+      (is (member "S.xpc" names :test #'equal))
+      (is (member "libx.dylib" names :test #'equal))
+      ;; the plug-in itself is signed with the entitlements given for it
+      (dolist (name '("S.xpc" "libx.dylib"))
+        (is= :preserve (app::nested-signing
+                        spec (find name paths :key (lambda (p) (first (basenames (list p))))
+                                              :test #'equal))))
+      (is (consp (app::nested-signing
+                  spec (find "Other.appex" paths :key (lambda (p) (first (basenames (list p))))
+                                                 :test #'equal)))))))
+
+(deftest an-extension-may-not-share-a-plugins-name
+  (let ((spec (spec-with :plugins (list (app::parse-plugin "/b/Preview.appex" #p"/"))
+                         :extensions (list (app::parse-extension
+                                            '("Preview" :sources ("a.m") :extension-point "p"
+                                              :principal-class "C")
+                                            #p"/src/")))))
+    (signals app:app-build-error (app::check-nested-bundle-names spec))
+    (setf (app::spec-plugins spec) (list (app::parse-plugin "/b/Other.appex" #p"/")))
+    (is (null (app::check-nested-bundle-names spec)))))
 
 ;;; ------------------------------------------------------------------
 ;;; built
@@ -327,7 +362,29 @@ bundle's signature strict."
     (bad '(:exports (("not a c name" "p::f"))))
     (bad '(:exports (42)))
     (bad '(:exports (("asdf_macos_app_start_lisp" "p::f"))))
-    (bad '(:exports ("p::f") :dynamic-space-size 512))))
+    (bad '(:exports ("p::f") :dynamic-space-size 512))
+    (dolist (size '("" "MB" "GB12" "5K5M" "512M" "0MB"))
+      (bad `(:exports ("p::f") :dynamic-space-size ,size))))
+  (dolist (size '("512MB" "1gb" "2GiB" "4096"))
+    (is (app::size-argument-p size))))
+
+(deftest one-c-name-is-one-export
+  (flet ((spec-of (&rest exports-lists)
+           (spec-with :extensions
+                      (loop for exports in exports-lists
+                            for i from 0
+                            collect (app::parse-extension
+                                     `(,(format nil "E~d" i) :sources ("a.m") :extension-point "p"
+                                       :principal-class "C" :lisp (:exports ,exports))
+                                     #p"/src/")))))
+    ;; the same export in two extensions is one
+    (is= '(("f" . "p::f") ("g" . "p::g"))
+         (app::library-exports (spec-of '("p::f") '("p::f" "p::g"))))
+    ;; one C name for two symbols is not
+    (signals app:app-build-error
+      (app::library-exports (spec-of '(("render" "a::render")) '(("render" "b::render")))))
+    (signals app:app-build-error
+      (app::library-exports (spec-of '(("render" "a::render") ("render" "b::render")))))))
 
 (deftest lisp-glue-defines-each-export-and-loads-the-extensions-core
   (let ((glue (app::lisp-glue-source
@@ -340,7 +397,13 @@ bundle's signature strict."
     (is (search "CFSTR(\"sbcl\"), CFSTR(\"core\")" glue))
     (is (search "\"256MB\"" glue))
     ;; a fatal error must end the process, not wait for ldb's input
-    (is (search "--disable-ldb" glue))))
+    (is (search "--disable-ldb" glue)))
+  ;; every export of the shared core, which writes them all as it starts
+  (let ((glue (app::lisp-glue-source
+               (app::make-lisp-spec :exports '(("a_fn" . "p::a")) :dynamic-space-size "1GB")
+               '(("a_fn" . "p::a") ("b_fn" . "p::b")))))
+    (is (search "void *a_fn;" glue))
+    (is (search "void *b_fn;" glue))))
 
 (deftest lisp-extensions-link-libsbcl
   (if (not (ignore-errors (app::libsbcl-path)))
